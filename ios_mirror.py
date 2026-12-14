@@ -23,13 +23,34 @@ from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
 from pymobiledevice3.remote.core_device.display_service import DisplayService, is_media_in_use_error
 from pymobiledevice3.remote.core_device.hid_service import (
+    ASCII_TO_HID,
     DIGITIZER_EDGE_BOTTOM,
     DIGITIZER_EDGE_NONE,
     DIGITIZER_EDGE_TOP,
     DIGITIZER_EVENT_END,
     DIGITIZER_EVENT_POSITION,
     DIGITIZER_EVENT_START,
+    KEY_A,
+    KEY_BACKSPACE,
+    KEY_DOWN,
+    KEY_ENTER,
+    KEY_LEFT,
+    KEY_LEFT_ALT,
+    KEY_LEFT_CTRL,
+    KEY_LEFT_GUI,
+    KEY_LEFT_SHIFT,
+    KEY_RIGHT,
+    KEY_RIGHT_ALT,
+    KEY_RIGHT_CTRL,
+    KEY_RIGHT_GUI,
+    KEY_RIGHT_SHIFT,
+    KEY_SPACE,
+    KEY_TAB,
+    KEY_UP,
+    KEY_0,
+    KEY_1,
     IndigoHIDService,
+    UniversalHIDServiceService,
 )
 from pymobiledevice3.remote.core_device.rtp import (
     extend_sequence,
@@ -74,6 +95,68 @@ BUTTONS = {
 STATE_DOWN, STATE_UP = 1, 2  # HID 按键状态：按下 / 抬起
 
 logger = logging.getLogger("ios_mirror")
+
+# 方向键、退格、回车和修饰键没有字符，按物理键位对应 HID
+_SPECIAL_KEYS = {}
+
+
+def _fill_special_keys():
+    """pygame 初始化之后才能读到键值，所以延迟填表。"""
+    if _SPECIAL_KEYS:
+        return
+    _SPECIAL_KEYS.update({
+        pygame.K_BACKSPACE: KEY_BACKSPACE,
+        pygame.K_RETURN: KEY_ENTER,
+        pygame.K_KP_ENTER: KEY_ENTER,
+        pygame.K_TAB: KEY_TAB,
+        pygame.K_SPACE: KEY_SPACE,
+        pygame.K_UP: KEY_UP,
+        pygame.K_DOWN: KEY_DOWN,
+        pygame.K_LEFT: KEY_LEFT,
+        pygame.K_RIGHT: KEY_RIGHT,
+        pygame.K_LSHIFT: KEY_LEFT_SHIFT,
+        pygame.K_RSHIFT: KEY_RIGHT_SHIFT,
+        pygame.K_LCTRL: KEY_LEFT_CTRL,
+        pygame.K_RCTRL: KEY_RIGHT_CTRL,
+        pygame.K_LALT: KEY_LEFT_ALT,
+        pygame.K_RALT: KEY_RIGHT_ALT,
+        pygame.K_LMETA: KEY_LEFT_GUI,
+        pygame.K_RMETA: KEY_RIGHT_GUI,
+    })
+
+
+def key_action(key, mods, text):
+    """把一次按键分成退出、Command 快捷键，或要发给手机的键位。
+
+    返回 ("quit", ())、("button", (名字,))、("type", (键位, 是否另加 Shift))、("ignore", ())。
+    """
+    _fill_special_keys()
+    if key == pygame.K_ESCAPE:
+        return "quit", ()
+    # Command 按住才走原来的手机按键，否则这些键就是普通输入
+    if mods & pygame.KMOD_META:
+        if key == pygame.K_h:
+            return "button", ("home",)
+        if key == pygame.K_l:
+            return "button", ("lock",)
+        if key in (pygame.K_UP, pygame.K_EQUALS):
+            return "button", ("volume_up",)
+        if key in (pygame.K_DOWN, pygame.K_MINUS):
+            return "button", ("volume_down",)
+    special = _SPECIAL_KEYS.get(key)
+    if special is not None:
+        return "type", (special, False)
+    ch = text or ""
+    if len(ch) == 1 and ch in ASCII_TO_HID:
+        usage, needs_shift = ASCII_TO_HID[ch]
+        return "type", (usage, needs_shift)
+    if pygame.K_a <= key <= pygame.K_z:
+        return "type", (KEY_A + (key - pygame.K_a), False)
+    if pygame.K_1 <= key <= pygame.K_9:
+        return "type", (KEY_1 + (key - pygame.K_1), False)
+    if key == pygame.K_0:
+        return "type", (KEY_0, False)
+    return "ignore", ()
 
 
 def apply_dock_icon():
@@ -132,6 +215,11 @@ class MirrorApp:
         self._remote_ssrc = 0
         self._rtcp_dest = None
         self._rtp_highest_seq = 0
+        self._keyboard = None
+        self._kb_id = None
+        self._kb_failed = False
+        self._kb_lock = None
+        self._held_keys = {}
 
     def run(self):
         """入口：建连 -> 挂载开发者镜像 -> 开窗口。"""
@@ -340,6 +428,7 @@ class MirrorApp:
             int(cfg.get("CustomWidth", 0)),
             int(cfg.get("CustomHeight", 0)),
         )
+        await self._open_keyboard()
         keep = asyncio.create_task(self._rtcp_keepalive(transport))
         self._video_tasks.append(keep)
         await self._recv_video(transport)
@@ -509,6 +598,64 @@ class MirrorApp:
         await asyncio.sleep(0.05)
         await self.hid.send_button(usage_page, usage_code, STATE_UP)
 
+    async def _open_keyboard(self):
+        """视频流已经开着时，向手机注册一把虚拟键盘。失败不影响画面和触控。"""
+        if self._kb_id is not None or self._kb_failed or self.rsd is None:
+            return
+        if self._kb_lock is None:
+            self._kb_lock = asyncio.Lock()
+        async with self._kb_lock:
+            if self._kb_id is not None or self._kb_failed:
+                return
+            try:
+                if self._keyboard is None:
+                    keyboard = UniversalHIDServiceService(self.rsd)
+                    await keyboard.connect()
+                    self._keyboard = keyboard
+                self._kb_id = await self._keyboard.create_keyboard_service()
+                logger.info("虚拟键盘已注册")
+            except Exception as exc:
+                self._kb_failed = True
+                logger.info("虚拟键盘未就绪: %s", exc)
+
+    def begin_key(self, pygame_key, usage, pin_shift):
+        """记下这个键，并把当前按住的全部键位发给手机。"""
+        if pygame_key in self._held_keys:
+            return
+        owned = [usage]
+        held_now = {item for group in self._held_keys.values() for item in group}
+        if pin_shift and KEY_LEFT_SHIFT not in held_now and KEY_RIGHT_SHIFT not in held_now:
+            owned.insert(0, KEY_LEFT_SHIFT)
+        self._held_keys[pygame_key] = tuple(owned)
+        self._flush_keys()
+
+    def end_key(self, pygame_key):
+        """松开一个键，重发剩下还按着的键位。"""
+        if pygame_key not in self._held_keys:
+            return
+        del self._held_keys[pygame_key]
+        self._flush_keys()
+
+    def _flush_keys(self):
+        """把当前按住的键位合成一份报告。空表示全部松开。"""
+        seen = []
+        for group in self._held_keys.values():
+            for usage in group:
+                if usage not in seen:
+                    seen.append(usage)
+        self.submit(self._send_keys(tuple(seen)))
+
+    async def _send_keys(self, usages):
+        """把一份完整的按键报告发给虚拟键盘。"""
+        await self._open_keyboard()
+        if self._keyboard is None or self._kb_id is None or self._kb_lock is None:
+            return
+        async with self._kb_lock:
+            try:
+                await self._keyboard.send_keyboard(self._kb_id, usages)
+            except Exception as exc:
+                logger.info("发送按键失败: %s", exc)
+
     def event_loop(self):
         """主线程：处理鼠标和键盘事件。"""
         running = True
@@ -520,16 +667,16 @@ class MirrorApp:
                     self._win_size = (max(int(event.w), WINDOW_MIN), max(int(event.h), WINDOW_MIN))
                     self.redraw = True
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
+                    action, payload = key_action(event.key, event.mod, getattr(event, "unicode", ""))
+                    if action == "quit":
                         running = False
-                    elif event.key == pygame.K_h:
-                        self.press_button("home")
-                    elif event.key == pygame.K_l:
-                        self.press_button("lock")
-                    elif event.key == pygame.K_EQUALS or event.key == pygame.K_UP:
-                        self.press_button("volume_up")
-                    elif event.key == pygame.K_MINUS or event.key == pygame.K_DOWN:
-                        self.press_button("volume_down")
+                    elif action == "button":
+                        self.press_button(payload[0])
+                    elif action == "type":
+                        usage, pin_shift = payload
+                        self.begin_key(event.key, usage, pin_shift)
+                elif event.type == pygame.KEYUP:
+                    self.end_key(event.key)
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     if not self.view.collidepoint(event.pos):
                         continue
@@ -583,6 +730,16 @@ class MirrorApp:
                 await self._video_svc.close()
             except Exception:
                 pass
+        if self._keyboard is not None and self._kb_id is not None:
+            try:
+                await self._keyboard.send_keyboard(self._kb_id, ())
+            except Exception as exc:
+                logger.info("松开键盘失败: %s", exc)
+        if self._keyboard is not None:
+            try:
+                await self._keyboard.close()
+            except Exception as exc:
+                logger.info("关闭虚拟键盘失败: %s", exc)
         try:
             await self.hid.close()
         finally:

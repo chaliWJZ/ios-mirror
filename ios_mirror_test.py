@@ -1,0 +1,36 @@
+"""按键分类：普通键发给手机，Command 组合才走快捷键。"""
+import pygame
+
+import ios_mirror
+from pymobiledevice3.remote.core_device.hid_service import KEY_A, KEY_H, KEY_L, KEY_LEFT_SHIFT
+
+
+def test_letter_goes_to_keyboard():
+    assert ios_mirror.key_action(pygame.K_h, 0, "h") == ("type", (KEY_H, False))
+    assert ios_mirror.key_action(pygame.K_a, 0, "A") == ("type", (KEY_A, True))
+
+
+def test_command_shortcuts_are_buttons():
+    meta = pygame.KMOD_META
+    assert ios_mirror.key_action(pygame.K_h, meta, "h") == ("button", ("home",))
+    assert ios_mirror.key_action(pygame.K_l, meta, "l") == ("button", ("lock",))
+    assert ios_mirror.key_action(pygame.K_UP, meta, "") == ("button", ("volume_up",))
+    assert ios_mirror.key_action(pygame.K_EQUALS, meta, "=") == ("button", ("volume_up",))
+    assert ios_mirror.key_action(pygame.K_DOWN, meta, "") == ("button", ("volume_down",))
+    assert ios_mirror.key_action(pygame.K_MINUS, meta, "-") == ("button", ("volume_down",))
+
+
+def test_plain_h_and_l_are_not_shortcuts():
+    assert ios_mirror.key_action(pygame.K_l, 0, "l")[0] == "type"
+    assert ios_mirror.key_action(pygame.K_UP, 0, "") == ("type", (ios_mirror.KEY_UP, False))
+
+
+def test_escape_quits_even_with_command():
+    assert ios_mirror.key_action(pygame.K_ESCAPE, pygame.KMOD_META, "") == ("quit", ())
+
+
+def test_shift_letter_pins_shift():
+    kind, payload = ios_mirror.key_action(pygame.K_a, pygame.KMOD_SHIFT, "A")
+    assert kind == "type"
+    assert payload == (KEY_A, True)
+    assert KEY_LEFT_SHIFT != payload[0]
