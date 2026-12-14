@@ -79,6 +79,14 @@ EDGE_THRESHOLD = 0.03
 # 触控指令之间的最小间隔（秒）
 SEND_GAP = 0.012
 
+# 滚轮 1 个单位换成屏幕高度的比例。正值是向上滚，手指也向上移动
+WHEEL_DRAG = 0.12
+
+
+def wheel_finger_delta(wheel_y, step=WHEEL_DRAG):
+    """向上滚时手指在手机上向上移，内容跟着往上，和 Mac 自然滚动一致。"""
+    return -float(wheel_y) * step
+
 # 窗口最大高度（像素），以及拖到多小就不再缩小
 WINDOW_MAX_H = 820
 WINDOW_MIN = 180
@@ -220,6 +228,8 @@ class MirrorApp:
         self._kb_failed = False
         self._kb_lock = None
         self._held_keys = {}
+        self._scroll_q = None
+        self._scroll_down = False
 
     def run(self):
         """入口：建连 -> 挂载开发者镜像 -> 开窗口。"""
@@ -577,6 +587,75 @@ class MirrorApp:
         if self.loop and not self.loop.is_closed():
             asyncio.run_coroutine_threadsafe(coro, self.loop)
 
+    def on_wheel(self, event):
+        """滚轮每一格在鼠标位置合成一段竖向拖动。左键正在拖时这一格丢掉。"""
+        if self.dragging or self.view is None or not self.view.collidepoint(pygame.mouse.get_pos()):
+            return
+        wheel_y = getattr(event, "precise_y", 0) or getattr(event, "y", 0) or 0
+        delta = wheel_finger_delta(wheel_y)
+        if abs(delta) < 0.004:
+            return
+        x, y = self.to_device(pygame.mouse.get_pos())
+        self.submit(self._push_scroll(x, y, delta))
+
+    async def _push_scroll(self, x, y, delta):
+        """把一格滚轮放进队列。连续滚轮共用一根手指，停一下再抬起。"""
+        if self._scroll_q is None:
+            self._scroll_q = asyncio.Queue()
+            asyncio.create_task(self._scroll_worker())
+        await self._scroll_q.put((x, y, delta))
+
+    async def _scroll_worker(self):
+        """按队列把滚轮收成按下、移动、松开。"""
+        while True:
+            x, y, delta = await self._scroll_q.get()
+            if self.dragging or self.hid is None:
+                continue
+            y = min(max(y, 0.0), 1.0)
+            self._scroll_down = True
+            try:
+                await self.hid.send_digitizer(x, y, DIGITIZER_EVENT_START, edge=DIGITIZER_EDGE_NONE)
+                while True:
+                    y = await self._glide(x, y, delta)
+                    if self.dragging or self.hid is None:
+                        break
+                    extra = 0.0
+                    while True:
+                        try:
+                            x2, _mouse_y, piece = self._scroll_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        x = min(max(x2, 0.0), 1.0)
+                        extra += piece
+                    if extra:
+                        delta = extra
+                        continue
+                    try:
+                        x2, _mouse_y, delta = await asyncio.wait_for(self._scroll_q.get(), 0.05)
+                    except asyncio.TimeoutError:
+                        break
+                    x = min(max(x2, 0.0), 1.0)
+            except Exception as exc:
+                logger.info("滚轮滑动失败: %s", exc)
+            finally:
+                self._scroll_down = False
+                if self.hid is not None:
+                    try:
+                        await self.hid.send_digitizer(x, y, DIGITIZER_EVENT_END, edge=DIGITIZER_EDGE_NONE)
+                    except Exception as exc:
+                        logger.info("滚轮抬手失败: %s", exc)
+
+    async def _glide(self, x, y, delta):
+        """把这一格的位移拆成几步，让手机认出是滑动而不是点击。"""
+        step = delta / 5
+        for _ in range(5):
+            if self.dragging or self.hid is None:
+                return y
+            y = min(max(y + step, 0.0), 1.0)
+            await self.hid.send_digitizer(x, y, DIGITIZER_EVENT_POSITION, edge=DIGITIZER_EDGE_NONE)
+            await asyncio.sleep(0.01)
+        return y
+
     def send_touch(self, x, y, event_type, edge):
         """发送一个触控点，并按固定间隔节流。"""
         now = time.monotonic()
@@ -677,6 +756,8 @@ class MirrorApp:
                         self.begin_key(event.key, usage, pin_shift)
                 elif event.type == pygame.KEYUP:
                     self.end_key(event.key)
+                elif event.type == pygame.MOUSEWHEEL:
+                    self.on_wheel(event)
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     if not self.view.collidepoint(event.pos):
                         continue
@@ -701,7 +782,7 @@ class MirrorApp:
         if self._closed:
             return
         self._closed = True
-        if self.dragging:
+        if self.hid is not None and (self.dragging or self._scroll_down):
             self.submit(self.hid.send_digitizer(0.5, 0.5, DIGITIZER_EVENT_END))
         if self.loop and not self.loop.is_closed():
             fut = asyncio.run_coroutine_threadsafe(self.async_close(), self.loop)

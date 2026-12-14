@@ -29,6 +29,12 @@ def test_escape_quits_even_with_command():
     assert ios_mirror.key_action(pygame.K_ESCAPE, pygame.KMOD_META, "") == ("quit", ())
 
 
+def test_wheel_up_moves_finger_up():
+    assert ios_mirror.wheel_finger_delta(1) == -ios_mirror.WHEEL_DRAG
+    assert ios_mirror.wheel_finger_delta(-2) == 2 * ios_mirror.WHEEL_DRAG
+    assert ios_mirror.wheel_finger_delta(0) == 0
+
+
 def test_shift_letter_pins_shift():
     kind, payload = ios_mirror.key_action(pygame.K_a, pygame.KMOD_SHIFT, "A")
     assert kind == "type"
