@@ -20,6 +20,7 @@ from PIL import Image
 
 from pymobiledevice3.exceptions import DeveloperDiskImageServiceError
 from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.usbmux import list_devices, wait_for_device_detach
 from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
 from pymobiledevice3.remote.core_device.display_service import DisplayService, is_media_in_use_error
 from pymobiledevice3.remote.core_device.hid_service import (
@@ -86,6 +87,35 @@ WHEEL_DRAG = 0.12
 def wheel_finger_delta(wheel_y, step=WHEEL_DRAG):
     """向上滚时手指在手机上向上移，内容跟着往上，和 Mac 自然滚动一致。"""
     return -float(wheel_y) * step
+
+
+def cable_unplugged(tunnel):
+    """隧道建好之后又被拆掉，就是线拔了。还没建连时不算。"""
+    if tunnel is None:
+        return False
+    return getattr(tunnel, "_exit_stack", None) is None
+
+
+def session_dead(unplugged, tunnel):
+    """画面已经开着，隧道拆了或者 USB 上报手机没了，就要退出。"""
+    return bool(unplugged) or cable_unplugged(tunnel)
+
+
+_exit_once = threading.Lock()
+
+
+def force_exit(reason):
+    """立刻结束进程。线已经拔了，再等手机回话只会把窗口留在上一帧。"""
+    if not _exit_once.acquire(blocking=False):
+        time.sleep(1)
+        os._exit(0)
+    logger.info("%s", reason)
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
+    os._exit(0)
 
 # 窗口最大高度（像素），以及拖到多小就不再缩小
 WINDOW_MAX_H = 820
@@ -195,6 +225,7 @@ class MirrorApp:
         self.hid = None
         self.rsd = None
         self.tunnel = None
+        self.udid = None
         self.capture = None
         self.scale = 1.0
         self.display_id = 1
@@ -207,6 +238,7 @@ class MirrorApp:
         self.redraw = False
         self.quit_requested = False
         self._closed = False
+        self._quitting = False
         self.dragging = False
         self.drag_edge = DIGITIZER_EDGE_NONE
         self.last_send = 0.0
@@ -230,6 +262,7 @@ class MirrorApp:
         self._held_keys = {}
         self._scroll_q = None
         self._scroll_down = False
+        self._unplugged = False
 
     def run(self):
         """入口：建连 -> 挂载开发者镜像 -> 开窗口。"""
@@ -264,6 +297,7 @@ class MirrorApp:
         lockdown = await create_using_usbmux()
         product_version = lockdown.product_version
         device_name = lockdown.display_name or "iPhone"
+        self.udid = lockdown.udid or lockdown.identifier
         logger.info("已连接设备: %s (iOS %s)", device_name, product_version)
         await lockdown.close()
         # iOS 27 的开发者镜像只能走隧道安装，所以先开隧道再挂载
@@ -361,6 +395,10 @@ class MirrorApp:
         self.install_quit_hook()
         # 视频和触控共用同一个网络事件循环
         self.submit(self.video_task())
+        self.submit(self.watch_usb())
+        # 不跟窗口线程绑在一起：窗口卡在上一帧时，这条线程照样能结束进程
+        threading.Thread(target=self.watch_cable, name="cable-watch", daemon=True).start()
+        logger.info("拔线检测已开启")
         self.event_loop()
 
     def on_video_frame(self, bgra):
@@ -457,7 +495,12 @@ class MirrorApp:
         while True:
             try:
                 data = await transport.recv()
-            except (OSError, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                # 线拔了之后收包会失败。记下，窗口线程马上退出进程
+                self._unplugged = True
+                logger.info("视频通道已断")
                 return
             payload = rtp_payload(data)
             if payload is None:
@@ -735,10 +778,37 @@ class MirrorApp:
             except Exception as exc:
                 logger.info("发送按键失败: %s", exc)
 
+    def watch_cable(self):
+        """后台盯着线。窗口线程卡住时，这里照样结束进程。"""
+        while not self._quitting:
+            if session_dead(self._unplugged, self.tunnel):
+                force_exit("线已拔出，退出")
+            time.sleep(0.2)
+
+    async def watch_usb(self):
+        """向 usbmux 确认这台手机还在。线拔了它会从列表里消失。"""
+        if not self.udid:
+            return
+        try:
+            devices = await list_devices()
+            if not any(device.matches_udid(self.udid) for device in devices):
+                logger.info("拔线检测没在 USB 上看到这台手机，改看隧道")
+                return
+            gone = await wait_for_device_detach(self.udid)
+        except Exception as exc:
+            logger.info("拔线检测中断: %s", exc)
+            return
+        if gone:
+            self._unplugged = True
+            logger.info("USB 上已经没有这台手机")
+
     def event_loop(self):
         """主线程：处理鼠标和键盘事件。"""
         running = True
         while running and not self.quit_requested:
+            # 线一拔就结束进程，程序坞才能再点开。不再等手机回话
+            if session_dead(self._unplugged, self.tunnel):
+                force_exit("线已拔出，退出")
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
@@ -778,20 +848,27 @@ class MirrorApp:
         self.shutdown()
 
     def shutdown(self):
-        """退出前收尾：抬起触点、关闭通道。"""
+        """退出前收尾。线已经不在就马上结束；线还在也只等一小会儿，避免停在上一帧。"""
         if self._closed:
             return
         self._closed = True
+        # 先停掉拔线线程，避免正常退出时它把「主动关隧道」当成拔线
+        self._quitting = True
+        if session_dead(self._unplugged, self.tunnel):
+            force_exit("线已拔出，退出")
         if self.hid is not None and (self.dragging or self._scroll_down):
             self.submit(self.hid.send_digitizer(0.5, 0.5, DIGITIZER_EVENT_END))
         if self.loop and not self.loop.is_closed():
             fut = asyncio.run_coroutine_threadsafe(self.async_close(), self.loop)
             try:
-                fut.result(timeout=3)
-            except Exception as e:
-                logger.error("关闭连接出错: %r", e)
-            self.loop.call_soon_threadsafe(self.loop.stop)
-        pygame.quit()
+                fut.result(timeout=1.5)
+            except Exception as exc:
+                logger.info("关闭连接: %s", exc)
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except Exception:
+                pass
+        force_exit("已退出")
 
     async def async_close(self):
         """关闭视频、触控通道和隧道。"""

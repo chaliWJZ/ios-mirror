@@ -29,6 +29,30 @@ def test_escape_quits_even_with_command():
     assert ios_mirror.key_action(pygame.K_ESCAPE, pygame.KMOD_META, "") == ("quit", ())
 
 
+def test_session_dead_when_flag_or_tunnel_drops():
+    class Tunnel:
+        _exit_stack = object()
+
+    up = Tunnel()
+    assert ios_mirror.session_dead(False, up) is False
+    assert ios_mirror.session_dead(True, up) is True
+    up._exit_stack = None
+    assert ios_mirror.session_dead(False, up) is True
+    assert ios_mirror.session_dead(False, None) is False
+
+
+def test_cable_unplugged_only_after_tunnel_drops():
+    assert ios_mirror.cable_unplugged(None) is False
+
+    class Tunnel:
+        _exit_stack = object()
+
+    up = Tunnel()
+    assert ios_mirror.cable_unplugged(up) is False
+    up._exit_stack = None
+    assert ios_mirror.cable_unplugged(up) is True
+
+
 def test_wheel_up_moves_finger_up():
     assert ios_mirror.wheel_finger_delta(1) == -ios_mirror.WHEEL_DRAG
     assert ios_mirror.wheel_finger_delta(-2) == 2 * ios_mirror.WHEEL_DRAG
