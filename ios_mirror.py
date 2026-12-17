@@ -101,20 +101,95 @@ def session_dead(unplugged, tunnel):
     return bool(unplugged) or cable_unplugged(tunnel)
 
 
-_exit_once = threading.Lock()
+
+
+def is_user_quit(event_type):
+    """红按钮发 WINDOWCLOSE，最后一个窗口关掉才发 QUIT。两种都是用户要退出。"""
+    return event_type in (pygame.QUIT, pygame.WINDOWCLOSE)
+
+
+# 线还插着时，退出前最多用这么久通知手机停掉投屏
+QUIT_NOTIFY_SEC = 0.3
+
+
+def frame_crop(video_w, video_h, device_w, device_h):
+    """编码器补的黑边裁掉，留下手机真实屏幕。"""
+    crop_w = min(device_w, video_w) if device_w > 0 else video_w
+    crop_h = min(device_h, video_h) if device_h > 0 else video_h
+    return crop_w, crop_h
+
+
+def scale_bgra(data, video_w, video_h, device_w, device_h, target):
+    """把一帧 BGRA 裁好并缩放到窗口像素大小。放在后台做，主线程才能马上收到退出。"""
+    if not data or video_w <= 0 or video_h <= 0:
+        return None
+    if target[0] <= 0 or target[1] <= 0 or len(data) < video_w * video_h * 4:
+        return None
+    image = Image.frombuffer("RGBA", (video_w, video_h), data, "raw", "BGRA", 0, 1)
+    crop_w, crop_h = frame_crop(video_w, video_h, device_w, device_h)
+    if crop_w != video_w or crop_h != video_h:
+        image = image.crop((0, 0, crop_w, crop_h))
+    if image.size != target:
+        image = image.resize(target, Image.Resampling.LANCZOS)
+    return image.tobytes("raw", "BGRA")
+
+
+_native_quit_hooked = False
+
+
+def hook_native_quit():
+    """程序坞「退出」在 SDLApplication.terminate:，红按钮在 windowShouldClose:。"""
+    global _native_quit_hooked
+    if _native_quit_hooked:
+        return
+    import ctypes
+    import objc
+    from AppKit import NSApplication
+
+    def terminate_(self, sender):
+        force_exit("已退出")
+
+    def windowShouldClose_(self, sender):
+        force_exit("已退出")
+        return False
+
+    app = NSApplication.sharedApplication()
+    app_name = app.className()
+    app_cls = objc.lookUpClass(app_name)
+    term = objc.selector(terminate_, signature=b"v@:@")
+    objc.classAddMethod(app_cls, b"scrcpy_terminate:", term)
+    win_cls = objc.lookUpClass("Cocoa_WindowListener")
+    close = objc.selector(windowShouldClose_, signature=b"B@:@")
+    objc.classAddMethod(win_cls, b"scrcpy_windowShouldClose:", close)
+    lib = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+    lib.sel_registerName.restype = ctypes.c_void_p
+    lib.sel_registerName.argtypes = [ctypes.c_char_p]
+    lib.class_getInstanceMethod.restype = ctypes.c_void_p
+    lib.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.method_exchangeImplementations.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.objc_getClass.restype = ctypes.c_void_p
+    lib.objc_getClass.argtypes = [ctypes.c_char_p]
+    app_ptr = lib.objc_getClass(app_name.encode())
+    term_left = lib.class_getInstanceMethod(app_ptr, lib.sel_registerName(b"terminate:"))
+    term_right = lib.class_getInstanceMethod(app_ptr, lib.sel_registerName(b"scrcpy_terminate:"))
+    win_ptr = lib.objc_getClass(b"Cocoa_WindowListener")
+    close_left = lib.class_getInstanceMethod(win_ptr, lib.sel_registerName(b"windowShouldClose:"))
+    close_right = lib.class_getInstanceMethod(win_ptr, lib.sel_registerName(b"scrcpy_windowShouldClose:"))
+    if term_left and term_right:
+        lib.method_exchangeImplementations(term_left, term_right)
+    if close_left and close_right:
+        lib.method_exchangeImplementations(close_left, close_right)
+    if term_left and term_right and close_left and close_right:
+        _native_quit_hooked = True
+        logger.info("退出已接到程序坞和红按钮")
 
 
 def force_exit(reason):
-    """立刻结束进程。线已经拔了，再等手机回话只会把窗口留在上一帧。"""
-    if not _exit_once.acquire(blocking=False):
-        time.sleep(1)
-        os._exit(0)
-    logger.info("%s", reason)
-    for handler in logging.getLogger().handlers:
-        try:
-            handler.flush()
-        except Exception:
-            pass
+    """立刻结束进程。不走日志锁，避免和缩放线程卡住。"""
+    try:
+        os.write(2, (str(reason) + "\n").encode())
+    except Exception:
+        pass
     os._exit(0)
 
 # 窗口最大高度（像素），以及拖到多小就不再缩小
@@ -173,6 +248,8 @@ def key_action(key, mods, text):
         return "quit", ()
     # Command 按住才走原来的手机按键，否则这些键就是普通输入
     if mods & pygame.KMOD_META:
+        if key == pygame.K_q:
+            return "quit", ()
         if key == pygame.K_h:
             return "button", ("home",)
         if key == pygame.K_l:
@@ -263,6 +340,17 @@ class MirrorApp:
         self._scroll_q = None
         self._scroll_down = False
         self._unplugged = False
+        self._released_once = False
+        self._busy_logged = False
+        self._status = "正在连接画面"
+        self._font = None
+        self._has_picture = False
+        self._scale_target = (1, 1)
+        self._scaled_lock = threading.Lock()
+        self._scaled_bytes = None
+        self._scaled_size = (0, 0)
+        self._scaled_ready = False
+        self._quit_once = threading.Lock()
 
     def run(self):
         """入口：建连 -> 挂载开发者镜像 -> 开窗口。"""
@@ -359,7 +447,7 @@ class MirrorApp:
     def install_quit_hook(self):
         """接住程序坞的「退出」。要在窗口创建之后装，否则系统把退出命令丢了。"""
         def on_signal(signum, frame):
-            self.quit_requested = True
+            force_exit("已退出")
 
         signal.signal(signal.SIGTERM, on_signal)
         signal.signal(signal.SIGINT, on_signal)
@@ -367,17 +455,35 @@ class MirrorApp:
             from AppKit import NSApplication
             from Foundation import NSObject
 
+            app = NSApplication.sharedApplication()
+            # 启动器为了图标提前创建了 NSApp，SDL 就跳过退出事件注册。这里补上。
+            app.finishLaunching()
             owner = self
 
             class QuitDelegate(NSObject):
                 def applicationShouldTerminate_(self, sender):
-                    owner.quit_requested = True
+                    owner.quit_app()
                     return 0
 
             self._quit_delegate = QuitDelegate.alloc().init()
-            NSApplication.sharedApplication().setDelegate_(self._quit_delegate)
+            app.setDelegate_(self._quit_delegate)
+            hook_native_quit()
+            logger.info("系统退出已接上: %s", app.className())
         except Exception as exc:
             logger.info("退出菜单未接上: %s", exc)
+
+    def claim_quit_hook(self):
+        """窗口库有时会盖掉退出代理，每帧再装回去。"""
+        delegate = getattr(self, "_quit_delegate", None)
+        if delegate is None:
+            return
+        try:
+            from AppKit import NSApplication
+            app = NSApplication.sharedApplication()
+            if app.delegate() is not delegate:
+                app.setDelegate_(delegate)
+        except Exception:
+            pass
 
     def start_window(self):
         """打开窗口并进入事件循环。"""
@@ -398,6 +504,9 @@ class MirrorApp:
         self.submit(self.watch_usb())
         # 不跟窗口线程绑在一起：窗口卡在上一帧时，这条线程照样能结束进程
         threading.Thread(target=self.watch_cable, name="cable-watch", daemon=True).start()
+        # 缩放不占主线程，点退出时不用等这一帧做完
+        self._scale_target = self.win.get_size()
+        threading.Thread(target=self.scale_loop, name="scale-frame", daemon=True).start()
         logger.info("拔线检测已开启")
         self.event_loop()
 
@@ -444,10 +553,24 @@ class MirrorApp:
                 return
 
     async def video_task(self):
-        """拉起 HEVC 视频流，解码后交给窗口。"""
+        """拉起 HEVC 视频流。手机还占着相机时，每秒再要一次，直到放开。"""
         svc = DisplayService(self.rsd)
         await svc.connect()
         self._video_svc = svc
+        while not self._quitting and not self._unplugged:
+            started = await self._start_video_once(svc)
+            if started is None:
+                return
+            if started:
+                await self._recv_video(self._video_transport)
+                return
+            await asyncio.sleep(1.0)
+
+    async def _start_video_once(self, svc):
+        """请求一次画面。相机被占返回 False，下次再试。别的失败返回 None。"""
+        if self._video_transport is not None:
+            self._video_transport.close()
+            self._video_transport = None
         transport, receiver_ip = open_media_receiver(svc, (8 * 1024 * 1024, 4 * 1024 * 1024))
         self._video_transport = transport
         sender_ip = self.rsd.service.address[0]
@@ -460,11 +583,24 @@ class MirrorApp:
                 client_session_id=uuid.uuid4(),
             )
         except Exception as exc:
+            transport.close()
+            self._video_transport = None
             if is_media_in_use_error(exc):
-                logger.error("手机正在使用相机或麦克风，先退出那个应用再重新打开本工具")
-            else:
-                logger.exception("启动视频流失败")
-            return
+                if not self._released_once:
+                    self._released_once = True
+                    self._status = "正在放开上一次投屏"
+                    logger.info("上一次投屏还占着相机，正在放开")
+                    try:
+                        await asyncio.wait_for(DisplayService.stop_all_streams(self.rsd), timeout=1.0)
+                    except Exception as stop_exc:
+                        logger.info("放开投屏: %s", stop_exc)
+                elif not self._busy_logged:
+                    self._busy_logged = True
+                    self._status = "请关掉手机上的相机、通话或录音"
+                    logger.info("手机相机或麦克风仍被占用，关掉相机或通话后再看")
+                return False
+            logger.exception("启动视频流失败")
+            return None
         cfg = answer.get("connection", {}).get("streamConfig", {})
         source_port = int(cfg.get("SourcePort", 0))
         self._local_ssrc = int(cfg.get("RemoteSSRC", 0))
@@ -476,10 +612,11 @@ class MirrorApp:
             int(cfg.get("CustomWidth", 0)),
             int(cfg.get("CustomHeight", 0)),
         )
+        self._status = ""
         await self._open_keyboard()
         keep = asyncio.create_task(self._rtcp_keepalive(transport))
         self._video_tasks.append(keep)
-        await self._recv_video(transport)
+        return True
 
     async def _recv_video(self, transport):
         """收 RTP，拼成一帧 HEVC，交给 VideoToolbox 解码。"""
@@ -573,40 +710,65 @@ class MirrorApp:
         win_w, win_h = self.screen.size
         self.view = pygame.Rect(0, 0, max(int(win_w), 1), max(int(win_h), 1))
 
-    def show_frame(self):
-        """有新画面或窗口被拉动时，按屏幕像素清晰缩放后铺满窗口。"""
-        new_frame = self.frame_event.is_set()
-        if not new_frame and not self.redraw:
-            return
-        self.frame_event.clear()
-        self.redraw = False
-        if new_frame:
-            data = self.frame
-            width, height = self.video_w, self.video_h
-            if not data or width <= 0 or height <= 0 or len(data) < width * height * 4:
-                return
+    def scale_loop(self):
+        """后台缩放。主线程只贴已经缩好的图，点退出不用等这一帧。"""
+        while not self._quitting:
+            if not self.frame_event.wait(0.2):
+                continue
+            self.frame_event.clear()
+            target = self._scale_target
             try:
-                # 编码器会在右边和底下补黑边，裁到手机真实屏幕
-                image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
-                crop_w = min(self.device_w, width) if self.device_w > 0 else width
-                crop_h = min(self.device_h, height) if self.device_h > 0 else height
-                if crop_w != width or crop_h != height:
-                    image = image.crop((0, 0, crop_w, crop_h))
-                self.frame_image = image.copy()
+                raw = scale_bgra(
+                    self.frame, self.video_w, self.video_h, self.device_w, self.device_h, target
+                )
             except Exception as exc:
-                logger.error("显示画面失败: %r", exc)
-                return
-        if self.frame_image is None or self.screen is None:
+                logger.info("缩放画面失败: %s", exc)
+                continue
+            if raw is None:
+                continue
+            with self._scaled_lock:
+                self._scaled_bytes = raw
+                self._scaled_size = target
+                self._scaled_ready = True
+            if self._scale_target != target:
+                self.frame_event.set()
+
+    def show_frame(self):
+        """把后台缩好的画面贴到窗口。这里不做缩放。"""
+        if self.screen is None:
             return
         self.win = self.screen.get_surface()
         self.fit_view()
         target = self.win.get_size()
-        image = self.frame_image
-        if image.size != target:
-            # 缩小时用 Lanczos，比邻近采样保留更多文字细节
-            image = image.resize(target, Image.Resampling.LANCZOS)
-        surface = pygame.image.frombuffer(image.tobytes("raw", "BGRA"), target, "BGRA").copy()
+        if target != self._scale_target:
+            self._scale_target = target
+            self.frame_event.set()
+        with self._scaled_lock:
+            if not self._scaled_ready or self._scaled_size != target:
+                # 已经有画面就留着，不要再用提示文字盖住
+                if not self._has_picture:
+                    self.paint_status()
+                return
+            raw = self._scaled_bytes
+            size = self._scaled_size
+            self._scaled_ready = False
+            self._has_picture = True
+            self._status = ""
+        surface = pygame.image.frombuffer(raw, size, "BGRA").copy()
         self.win.blit(surface, (0, 0))
+        self.screen.flip()
+
+    def paint_status(self):
+        """还没有画面时，在黑窗口上写明正在等什么。"""
+        if self.screen is None or not self._status:
+            return
+        self.win.fill((0, 0, 0))
+        if self._font is None:
+            # 系统字体名对不上，方块字就是这么来的。直接用这份中文字体文件
+            self._font = pygame.font.Font("/System/Library/Fonts/Hiragino Sans GB.ttc", 22)
+        text = self._font.render(self._status, True, (240, 240, 240))
+        rect = text.get_rect(center=(self.win.get_width() // 2, self.win.get_height() // 2))
+        self.win.blit(text, rect)
         self.screen.flip()
 
     def to_device(self, pos):
@@ -806,19 +968,21 @@ class MirrorApp:
         """主线程：处理鼠标和键盘事件。"""
         running = True
         while running and not self.quit_requested:
+            self.claim_quit_hook()
             # 线一拔就结束进程，程序坞才能再点开。不再等手机回话
             if session_dead(self._unplugged, self.tunnel):
                 force_exit("线已拔出，退出")
             for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    running = False
+                if is_user_quit(event.type):
+                    self.quit_app()
                 elif event.type == pygame.VIDEORESIZE:
                     self._win_size = (max(int(event.w), WINDOW_MIN), max(int(event.h), WINDOW_MIN))
                     self.redraw = True
+                    self.frame_event.set()
                 elif event.type == pygame.KEYDOWN:
                     action, payload = key_action(event.key, event.mod, getattr(event, "unicode", ""))
                     if action == "quit":
-                        running = False
+                        self.quit_app()
                     elif action == "button":
                         self.press_button(payload[0])
                     elif action == "type":
@@ -847,28 +1011,13 @@ class MirrorApp:
             self.clock.tick(60)
         self.shutdown()
 
-    def shutdown(self):
-        """退出前收尾。线已经不在就马上结束；线还在也只等一小会儿，避免停在上一帧。"""
-        if self._closed:
-            return
-        self._closed = True
-        # 先停掉拔线线程，避免正常退出时它把「主动关隧道」当成拔线
-        self._quitting = True
-        if session_dead(self._unplugged, self.tunnel):
-            force_exit("线已拔出，退出")
-        if self.hid is not None and (self.dragging or self._scroll_down):
-            self.submit(self.hid.send_digitizer(0.5, 0.5, DIGITIZER_EVENT_END))
-        if self.loop and not self.loop.is_closed():
-            fut = asyncio.run_coroutine_threadsafe(self.async_close(), self.loop)
-            try:
-                fut.result(timeout=1.5)
-            except Exception as exc:
-                logger.info("关闭连接: %s", exc)
-            try:
-                self.loop.call_soon_threadsafe(self.loop.stop)
-            except Exception:
-                pass
+    def quit_app(self):
+        """点退出就结束进程。放开上一次占用放到下次打开时再做。"""
         force_exit("已退出")
+
+    def shutdown(self):
+        """信号或循环结束时退出，和点关闭走同一条路。"""
+        self.quit_app()
 
     async def async_close(self):
         """关闭视频、触控通道和隧道。"""

@@ -25,6 +25,29 @@ def test_plain_h_and_l_are_not_shortcuts():
     assert ios_mirror.key_action(pygame.K_UP, 0, "") == ("type", (ios_mirror.KEY_UP, False))
 
 
+def test_frame_crop_drops_encoder_padding():
+    assert ios_mirror.frame_crop(1248, 2704, 1242, 2688) == (1242, 2688)
+    assert ios_mirror.frame_crop(100, 200, 0, 0) == (100, 200)
+
+
+def test_scale_bgra_resizes_off_the_main_path():
+    raw = bytes([1, 2, 3, 255]) * 4
+    out = ios_mirror.scale_bgra(raw, 2, 2, 2, 2, (1, 1))
+    assert out is not None and len(out) == 4
+    assert ios_mirror.scale_bgra(b"", 2, 2, 2, 2, (1, 1)) is None
+
+
+def test_close_button_and_quit_event_both_exit():
+    assert ios_mirror.is_user_quit(pygame.QUIT) is True
+    assert ios_mirror.is_user_quit(pygame.WINDOWCLOSE) is True
+    assert ios_mirror.is_user_quit(pygame.KEYDOWN) is False
+
+
+def test_command_q_quits():
+    assert ios_mirror.key_action(pygame.K_q, pygame.KMOD_META, "q") == ("quit", ())
+    assert ios_mirror.key_action(pygame.K_q, 0, "q")[0] == "type"
+
+
 def test_escape_quits_even_with_command():
     assert ios_mirror.key_action(pygame.K_ESCAPE, pygame.KMOD_META, "") == ("quit", ())
 
